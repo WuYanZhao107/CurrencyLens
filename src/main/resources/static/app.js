@@ -265,6 +265,50 @@ const t = () => I18N[lang];
 const signed = x => `${x >= 0 ? '+' : ''}${x.toFixed(2)}%`;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const dateValue = d => Date.parse(d + 'T00:00:00Z');
+const DAY_MS = 86400000;
+
+// First index i with arr[i] >= x (arr sorted ascending).
+function lowerBound(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] < x) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+// Index of the value in a sorted array closest to x.
+function nearestIndex(arr, x) {
+  const i = lowerBound(arr, x);
+  if (i <= 0) return 0;
+  if (i >= arr.length) return arr.length - 1;
+  return x - arr[i - 1] <= arr[i] - x ? i - 1 : i;
+}
+
+// Sorted timestamps of events relevant to the active pair; rebuilt only when pair or events change.
+let eventsVersion = 0;
+let eventIndexCache = { key: '', times: [] };
+function relevantEventTimes() {
+  const key = pair + ':' + eventsVersion;
+  if (eventIndexCache.key !== key) {
+    const rel = relevant[pair];
+    eventIndexCache = {
+      key,
+      times: events.filter(e => rel.includes(e.category)).map(e => dateValue(e.date)).sort((a, b) => a - b)
+    };
+  }
+  return eventIndexCache.times;
+}
+
+// Coalesce high-frequency pointer events into one update per animation frame.
+function rafThrottle(fn) {
+  let frame = 0, lastArg;
+  return arg => {
+    lastArg = arg;
+    if (frame) return;
+    frame = requestAnimationFrame(() => { frame = 0; fn(lastArg); });
+  };
+}
 
 const seriesCache = new Map();
 const customRangeCache = new Map();
@@ -378,13 +422,14 @@ function renderQuotes() {
         <div class="pair-identity">${flagPairHtml(symbol)}<span class="quote-name">${esc(symbol)}</span></div>
         <span class="badge ${isLive ? 'badge-live' : ''}">${esc(badgeLabel)}</span>
       </div>
-      <div class="quote-value tabular">${Number(q.rate).toFixed(4)}</div>
+      <div class="quote-value tabular${flashSymbols.has(symbol) ? ' flash' : ''}">${Number(q.rate).toFixed(4)}</div>
       <div class="quote-bottom">
         <span>${esc(bottomText)}</span>
         <span class="quote-time">${esc(q.time)}${isLive ? ' (UTC)' : ''}</span>
       </div>
     </article>`;
   }).join('');
+  flashSymbols.clear();
 
   const selected = quoteData.get(pairSymbols[pair]);
   $('mode').textContent = dict.selectedHint(labels[pair]);
@@ -404,9 +449,13 @@ function updateCheckedLabel() {
   }
 }
 
+const flashSymbols = new Set();
 async function loadQuote(symbol) {
   try {
     const result = await api('/api/market/quote?pair=' + encodeURIComponent(symbol));
+    const prev = quoteData.get(symbol);
+    const prevRate = prev && !prev.error && prev.quotes?.[0] ? Number(prev.quotes[0].rate) : null;
+    if (prevRate != null && Number(result.quotes?.[0]?.rate) !== prevRate) flashSymbols.add(symbol);
     quoteData.set(symbol, result);
     if (symbol === pairSymbols[pair] && referencePoints.length) {
       if (result.mode === 'live' && chartSource !== 'twelve') loadSeries();
@@ -571,6 +620,7 @@ async function loadEvents() {
     const d = await api('/api/market/events');
     events = d.events;
     eventErrors = d.errors;
+    eventsVersion++;
     eventsReady = true;
     updateEventStatus();
     renderEvents();
@@ -802,6 +852,7 @@ function drawCompare(animate = false) {
       <rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}" fill="transparent" id="hitbox"/>
     </svg>
     <div class="chart-tip" id="chartTip" hidden></div>`;
+  $('chartSvg').setAttribute('tabindex', '0');
 
   $('chartSource').textContent = dict.compareSource;
   $('chartTiming').textContent = dict.chartTimingDaily;
@@ -814,17 +865,20 @@ function drawCompare(animate = false) {
   $('compareLegend').hidden = false;
   $('compareLegend').innerHTML = seriesDefs.map(s => {
     const chg = pctSeries[s.key].at(-1);
-    return `<div class="compare-chip"><span class="compare-swatch" style="background:${s.color}"></span><span>${s.name}</span><span class="tabular ${chg >= 0 ? 'up' : 'down'}" style="padding:1px 5px;border-radius:4px">${signed(chg)}</span></div>`;
+    return `<div class="compare-chip"><span class="compare-swatch" style="background:${s.color};color:${s.color}"></span><span>${s.name}</span><span class="change tabular ${chg >= 0 ? 'up' : 'down'}">${signed(chg)}</span></div>`;
   }).join('');
   $('firstDate').textContent = data[0].date;
   $('lastDate').textContent = data.at(-1).date;
 
   const svg = $('chartSvg'), tip = $('chartTip');
-  let active = 0;
+  let active = data.length - 1;
   function hover(e) {
     const rect = svg.getBoundingClientRect();
     const x = ((e.clientX - rect.left) / rect.width) * w;
-    active = xCoords.reduce((best, px, i) => Math.abs(px - x) < Math.abs(xCoords[best] - x) ? i : best, 0);
+    show(nearestIndex(xCoords, x));
+  }
+  function show(i) {
+    active = i;
     const px = xCoords[active];
     const py = toY(pctSeries[pair][active]);
     $('crosshair').setAttribute('x1', px);
@@ -834,23 +888,41 @@ function drawCompare(animate = false) {
     const rows = seriesDefs.map(s => {
       const val = Number(data[active][s.key]).toFixed(4);
       const pct = signed(pctSeries[s.key][active]);
-      return `<div><span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${s.color};margin-right:6px"></span><strong>${s.name}</strong> &nbsp; ${pct} <span style="opacity:.75">(${val})</span></div>`;
+      return `<div class="tip-row"><span class="tip-swatch" style="background:${s.color}"></span><strong>${s.name}</strong> ${pct} <span class="tip-dim">(${val})</span></div>`;
     }).join('');
     tip.innerHTML = `${esc(data[active].date)}${rows}<small>${esc(dict.tipHint)}</small>`;
     tip.style.left = Math.min(Math.max((px / w) * 100, 18), 82) + '%';
     tip.style.top = Math.max(20, (py / h) * 100 - 4) + '%';
   }
-  svg.addEventListener('pointermove', hover);
-  svg.addEventListener('pointerleave', () => {
+  function hide() {
     tip.hidden = true;
     $('crosshair').setAttribute('visibility', 'hidden');
-  });
-  svg.addEventListener('click', e => {
-    hover(e);
+  }
+  function commit() {
     selectedDate = data[active].date;
     $('eventDate').value = selectedDate;
     renderEvents();
     experiment();
+  }
+  svg.addEventListener('pointermove', rafThrottle(hover));
+  svg.addEventListener('pointerleave', hide);
+  svg.addEventListener('blur', hide);
+  svg.addEventListener('click', e => { hover(e); commit(); });
+  bindChartKeys(svg, () => active, data.length, show, commit);
+}
+
+// Arrow keys move the crosshair, Enter selects that date — the chart is usable without a mouse.
+function bindChartKeys(svg, getActive, length, show, commit) {
+  svg.addEventListener('focus', () => show(getActive()));
+  svg.addEventListener('keydown', e => {
+    const step = e.shiftKey ? 10 : 1;
+    let next = null;
+    if (e.key === 'ArrowLeft') next = Math.max(0, getActive() - step);
+    else if (e.key === 'ArrowRight') next = Math.min(length - 1, getActive() + step);
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = length - 1;
+    else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); commit(); return; }
+    if (next != null) { e.preventDefault(); show(next); }
   });
 }
 
@@ -968,23 +1040,15 @@ function draw(animate = false) {
   lineLength = Math.ceil(lineLength) + 20;
 
   // Map central bank events within range to nearest chart index
+  // Each event is pinned to the first trading day on or within 3 days after it.
   const eventCountByIdx = new Map();
+  const dataMs = data.map(p => dateValue(p.date));
   if (eventsReady && events.length) {
-    const rel = relevant[pair];
-    const startDate = data[0].date, endDate = data.at(-1).date;
-    for (const ev of events) {
-      if (!rel.includes(ev.category) || ev.date < startDate || ev.date > endDate) continue;
-      const evMs = dateValue(ev.date);
-      let bestIdx = -1, bestDiff = Infinity;
-      for (let i = 0; i < data.length; i++) {
-        const diff = dateValue(data[i].date) - evMs;
-        if (diff >= 0 && diff <= 3 * 86400000 && diff < bestDiff) {
-          bestDiff = diff;
-          bestIdx = i;
-        }
-      }
-      if (bestIdx >= 0) {
-        eventCountByIdx.set(bestIdx, (eventCountByIdx.get(bestIdx) || 0) + 1);
+    const times = relevantEventTimes();
+    for (let k = lowerBound(times, dataMs[0]); k < times.length && times[k] <= dataMs.at(-1); k++) {
+      const idx = lowerBound(dataMs, times[k]);
+      if (idx < dataMs.length && dataMs[idx] - times[k] <= 3 * DAY_MS) {
+        eventCountByIdx.set(idx, (eventCountByIdx.get(idx) || 0) + 1);
       }
     }
   }
@@ -1045,7 +1109,7 @@ function draw(animate = false) {
         <path d="${line} L${right},${bottom} L${left},${bottom} Z" fill="url(#shade)"/>
         ${ma30Path ? `<path d="${ma30Path}" stroke="var(--chart-ma30)" stroke-dasharray="5 3" class="chart-ma-line"/>` : ''}
         ${ma7Path ? `<path d="${ma7Path}" stroke="var(--chart-ma7)" class="chart-ma-line"/>` : ''}
-        <path d="${line}" fill="none" stroke="var(--chart-line)" stroke-width="2.4" class="chart-line-path"/>
+        <path d="${line}" fill="none" stroke="var(--chart-line)" stroke-width="2.4" class="chart-line-path chart-glow"/>
         ${eventPins}
       </g>
       ${mark(highIndex, true)}
@@ -1055,6 +1119,7 @@ function draw(animate = false) {
       <rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}" fill="transparent" id="hitbox"/>
     </svg>
     <div class="chart-tip" id="chartTip" hidden></div>`;
+  $('chartSvg').setAttribute('tabindex', '0');
 
   const change = (v.at(-1) / v[0] - 1) * 100;
   $('chartPair').textContent = labels[pair];
@@ -1065,12 +1130,18 @@ function draw(animate = false) {
   $('lastDate').textContent = data.at(-1).date;
 
   const svg = $('chartSvg'), tip = $('chartTip');
-  let active = 0;
+  const xs = xy.map(p => p[0]);
+  const selIdx = selectedDate ? data.findIndex(p => p.date === selectedDate) : -1;
+  let active = selIdx >= 0 ? selIdx : data.length - 1;
 
   function hover(e) {
     const rect = svg.getBoundingClientRect();
     const x = ((e.clientX - rect.left) / rect.width) * w;
-    active = xy.reduce((best, p, i) => Math.abs(p[0] - x) < Math.abs(xy[best][0] - x) ? i : best, 0);
+    show(nearestIndex(xs, x));
+  }
+
+  function show(i) {
+    active = i;
     const [px, py] = xy[active];
     $('crosshair').setAttribute('x1', px);
     $('crosshair').setAttribute('x2', px);
@@ -1081,8 +1152,8 @@ function draw(animate = false) {
     tip.hidden = false;
     const evCount = eventCountByIdx.get(active) || 0;
     const maBits = [];
-    if (showMa7 && data[active].ma7 != null) maBits.push(`<span style="color:#93c5fd">MA7 ${data[active].ma7.toFixed(4)}</span>`);
-    if (showMa30 && data[active].ma30 != null) maBits.push(`<span style="color:#c4b5fd">MA30 ${data[active].ma30.toFixed(4)}</span>`);
+    if (showMa7 && data[active].ma7 != null) maBits.push(`<span class="tip-ma7">MA7 ${data[active].ma7.toFixed(4)}</span>`);
+    if (showMa30 && data[active].ma30 != null) maBits.push(`<span class="tip-ma30">MA30 ${data[active].ma30.toFixed(4)}</span>`);
     const maHtml = maBits.length ? `<small>${maBits.join(' &nbsp;·&nbsp; ')}</small>` : '';
     tip.innerHTML = `${esc(data[active].date)}${data[active].live ? esc(dict.tipLive(data[active].quoteTime)) : ''}<br><strong>${esc(labels[pair])} &nbsp; ${v[active].toFixed(6)}</strong>${maHtml}${evCount ? `<small class="tip-event">● ${esc(dict.tipEvents(evCount))}</small>` : ''}<small>${esc(dict.tipHint)}</small>`;
     const pctX = Math.min(Math.max((px / w) * 100, 18), 82);
@@ -1091,26 +1162,33 @@ function draw(animate = false) {
     tip.style.top = pctY + '%';
   }
 
-  svg.addEventListener('pointermove', hover);
-  svg.addEventListener('pointerleave', () => {
+  function hide() {
     tip.hidden = true;
     $('crosshair').setAttribute('visibility', 'hidden');
     $('dot').setAttribute('visibility', 'hidden');
-  });
-  svg.addEventListener('click', e => {
-    hover(e);
+  }
+  function commit() {
     selectedDate = data[active].date;
     $('eventDate').value = selectedDate;
+    const hadFocus = document.activeElement === svg;
     draw(false);
     renderEvents();
     experiment();
-  });
+    if (hadFocus) $('chartSvg')?.focus();
+  }
+
+  svg.addEventListener('pointermove', rafThrottle(hover));
+  svg.addEventListener('pointerleave', hide);
+  svg.addEventListener('blur', hide);
+  svg.addEventListener('click', e => { hover(e); commit(); });
+  bindChartKeys(svg, () => active, data.length, show, commit);
 }
 
 // As-of discipline: an event is usable only if its date is strictly before the observation date.
 function eventFlag(date) {
-  const tMs = dateValue(date);
-  return events.some(e => relevant[pair].includes(e.category) && dateValue(e.date) < tMs && dateValue(e.date) >= tMs - 7 * 86400000);
+  const tMs = dateValue(date), times = relevantEventTimes();
+  const i = lowerBound(times, tMs - 7 * DAY_MS);
+  return i < times.length && times[i] < tMs;
 }
 
 function experiment() {
@@ -1184,9 +1262,17 @@ function updateRangeStatusText() {
   else if (lastRangeNote.type === 'error') $('rangeStatus').textContent = dict.rangeError;
 }
 
-function applyTheme(next) {
+let themeAnimTimer = 0;
+function applyTheme(next, animate = false) {
   theme = next;
-  document.documentElement.setAttribute('data-theme', theme);
+  const root = document.documentElement;
+  if (animate) {
+    root.classList.add('theme-anim');
+    clearTimeout(themeAnimTimer);
+    themeAnimTimer = setTimeout(() => root.classList.remove('theme-anim'), 450);
+  }
+  root.setAttribute('data-theme', theme);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#060a09' : '#edf2ef');
   try { localStorage.setItem('cl_theme', theme); } catch (e) {}
   $('themeToggle').setAttribute('aria-label', t().themeToggleLabel);
   $('themeToggle').setAttribute('title', t().themeToggleLabel);
@@ -1235,7 +1321,7 @@ function applyLang(next) {
 }
 
 // Event Listeners
-$('themeToggle').addEventListener('click', () => applyTheme(theme === 'dark' ? 'light' : 'dark'));
+$('themeToggle').addEventListener('click', () => applyTheme(theme === 'dark' ? 'light' : 'dark', true));
 
 document.querySelectorAll('[data-lang-btn]').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -1532,6 +1618,55 @@ $('customRange').addEventListener('submit', async e => {
     if (submitBtn) submitBtn.disabled = false;
   }
 });
+
+// ---------- Liquid glass interactions ----------
+
+// Sliding "thumb" behind the selected button of each segmented control.
+function syncThumb(group) {
+  const selected = group.querySelector('button.selected');
+  if (!selected || !selected.offsetWidth) {
+    group.classList.remove('has-thumb');
+    return;
+  }
+  group.style.setProperty('--thumb-x', selected.offsetLeft + 'px');
+  group.style.setProperty('--thumb-w', selected.offsetWidth + 'px');
+  if (!group.classList.contains('has-thumb')) {
+    // First placement: jump into position without sliding in from the left edge.
+    group.classList.add('thumb-instant');
+    group.classList.add('has-thumb');
+    requestAnimationFrame(() => requestAnimationFrame(() => group.classList.remove('thumb-instant')));
+  }
+}
+
+const thumbGroups = ['.lang-switch', '#range', '#pairs', '#converterPresets']
+  .map(sel => document.querySelector(sel))
+  .filter(Boolean);
+thumbGroups.forEach(group => {
+  syncThumb(group);
+  new MutationObserver(() => syncThumb(group)).observe(group, { attributes: true, attributeFilter: ['class'], subtree: true, childList: true, characterData: true });
+});
+if (typeof ResizeObserver !== 'undefined') {
+  const ro = new ResizeObserver(entries => entries.forEach(entry => syncThumb(entry.target)));
+  thumbGroups.forEach(group => ro.observe(group));
+}
+document.fonts?.ready?.then(() => thumbGroups.forEach(group => syncThumb(group)));
+
+// Specular highlight that follows the pointer across glass surfaces.
+if (window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+  let lastGlass = null;
+  document.addEventListener('pointermove', rafThrottle(e => {
+    const glass = e.target.closest?.('.quote, .panel, header');
+    if (lastGlass && lastGlass !== glass) {
+      lastGlass.style.removeProperty('--mx');
+      lastGlass.style.removeProperty('--my');
+    }
+    lastGlass = glass;
+    if (!glass) return;
+    const r = glass.getBoundingClientRect();
+    glass.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+    glass.style.setProperty('--my', (e.clientY - r.top) + 'px');
+  }), { passive: true });
+}
 
 // Initialize
 syncMaButtons();

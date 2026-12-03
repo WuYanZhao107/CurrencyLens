@@ -2,7 +2,10 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="CurrencyLens：把 USD/CNY、AUD/CNY、AUD/USD 汇率走势与央行公告放在一起看的研究看板。">
+  <meta name="theme-color" content="#edf2ef">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231f5a42'/%3E%3Ctext x='32' y='44' font-size='34' text-anchor='middle' fill='%23c9f7a2'%3E%E2%97%88%3C/text%3E%3C/svg%3E">
   <title>CurrencyLens · 汇率与世界</title>
   <script>
     (function () {
@@ -12,6 +15,7 @@
           ? savedTheme
           : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
         document.documentElement.setAttribute('data-theme', theme);
+        if (theme === 'dark') document.querySelector('meta[name="theme-color"]').setAttribute('content', '#060a09');
         var savedLang = localStorage.getItem('cl_lang');
         var lang = savedLang === 'en' || savedLang === 'zh' ? savedLang : 'zh';
         document.documentElement.setAttribute('data-lang', lang);
@@ -132,7 +136,7 @@
               <div class="eyebrow">HISTORICAL PERFORMANCE</div>
               <h2><span data-i18n="chartTitle">汇率走势</span> <span class="title-glyph">↗</span></h2>
             </div>
-            <div class="segmented" id="range" role="tablist">
+            <div class="segmented" id="range" role="group" aria-label="Range">
               <button type="button" data-days="30" class="selected">1月</button>
               <button type="button" data-days="90">3月</button>
               <button type="button" data-days="180">6月</button>
@@ -150,7 +154,7 @@
 
           <div class="chart-tools">
             <div class="chart-tools-left">
-              <div class="pairs" id="pairs" role="tablist">
+              <div class="pairs" id="pairs" role="group" aria-label="Currency pair">
                 <button type="button" class="selected" data-pair="audCny">AUD / CNY</button>
                 <button type="button" data-pair="usdCny">USD / CNY</button>
                 <button type="button" data-pair="audUsd">AUD / USD</button>
@@ -208,7 +212,7 @@
             <div class="compare-legend" id="compareLegend" hidden></div>
           </div>
 
-          <div class="chart" id="chart">
+          <div class="chart" id="chart" aria-live="off">
             <div class="loading" data-i18n="loadingHistory">正在加载历史数据…</div>
           </div>
 
@@ -273,6 +277,6 @@
       </footer>
     </main>
   </div>
-  <script src="/app.js"></script>
+  <script src="/app.js" defer></script>
 </body>
 </html>

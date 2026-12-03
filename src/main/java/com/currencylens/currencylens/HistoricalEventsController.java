@@ -5,34 +5,95 @@ import java.net.http.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Element;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
 @RequestMapping("/api/market")
-public class HistoricalEventsController {
+public class HistoricalEventsController implements DisposableBean {
+    private static final Duration FRESH_TTL = Duration.ofHours(4);
+    private static final Duration RETRY_TTL = Duration.ofMinutes(2);
+    private static final String COVERAGE = "已覆盖澳洲联储、美联储 FOMC、中国人民银行及国家外汇管理局公开公告；只表示公开记录，不代表全部国际新闻。";
+
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).followRedirects(HttpClient.Redirect.NORMAL).build();
-    private Events cache;
-    private Instant expires = Instant.EPOCH;
+    /** 抓取全是网络等待，用虚拟线程代替公共 ForkJoinPool，不会占用 CPU 线程。 */
+    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final Object refreshLock = new Object();
+    private volatile Events cache;
+    private volatile Instant expires = Instant.EPOCH;
+    private CompletableFuture<Events> inFlight;
+
+    @Value("${currencylens.events.warmup:true}")
+    private boolean warmup;
 
     public record Event(String date, String source, String title, String url, String category) {}
     public record Events(List<Event> events, List<String> errors, String coverage) {}
     private record FetchOutcome(List<Event> events, String error) {}
 
+    /** 启动后在后台预抓一次，第一个打开页面的人不用等。 */
+    @EventListener(ApplicationReadyEvent.class)
+    public void warmUp() {
+        if (warmup) refreshAsync();
+    }
+
+    @Override
+    public void destroy() {
+        executor.shutdownNow();
+    }
+
+    /**
+     * 缓存新鲜时直接返回；过期但已有数据时先返回旧数据并在后台刷新；
+     * 只有从未成功抓取过时才等待本次抓取。并发请求共享同一次抓取。
+     */
     @GetMapping("/events")
-    public synchronized Events events() {
-        if (cache != null && Instant.now().isBefore(expires)) return cache;
+    public Events events() {
+        Events current = cache;
+        if (current != null && Instant.now().isBefore(expires)) return current;
+        CompletableFuture<Events> refresh = refreshAsync();
+        if (current != null) return current;
+        return refresh.join();
+    }
+
+    private CompletableFuture<Events> refreshAsync() {
+        synchronized (refreshLock) {
+            if (inFlight != null) return inFlight;
+            CompletableFuture<Events> task = new CompletableFuture<>();
+            inFlight = task;
+            executor.execute(() -> {
+                try {
+                    task.complete(fetchAll());
+                } catch (Throwable t) {
+                    Events fallback = cache != null ? cache : new Events(List.of(), List.of("历史公告暂时不可用"), COVERAGE);
+                    expires = Instant.now().plus(RETRY_TTL);
+                    task.complete(fallback);
+                } finally {
+                    synchronized (refreshLock) {
+                        if (inFlight == task) inFlight = null;
+                    }
+                }
+            });
+            return task;
+        }
+    }
+
+    private Events fetchAll() {
         int currentYear = LocalDate.now(ZoneOffset.UTC).getYear();
         int minYear = currentYear - 2;
         List<CompletableFuture<FetchOutcome>> futures = new ArrayList<>();
         for (int year = minYear; year <= currentYear; year++) {
             final int targetYear = year;
-            futures.add(CompletableFuture.supplyAsync(() -> loadRba(targetYear)));
-            futures.add(CompletableFuture.supplyAsync(() -> loadFed(targetYear)));
+            futures.add(CompletableFuture.supplyAsync(() -> loadRba(targetYear), executor));
+            futures.add(CompletableFuture.supplyAsync(() -> loadFed(targetYear), executor));
         }
-        futures.add(CompletableFuture.supplyAsync(() -> loadPbc(minYear)));
-        futures.add(CompletableFuture.supplyAsync(() -> loadSafe(minYear)));
+        futures.add(CompletableFuture.supplyAsync(() -> loadPbc(minYear), executor));
+        futures.add(CompletableFuture.supplyAsync(() -> loadSafe(minYear), executor));
 
         var events = new ArrayList<Event>();
         var errors = new ArrayList<String>();
@@ -41,14 +102,19 @@ public class HistoricalEventsController {
             events.addAll(outcome.events());
             if (outcome.error() != null) errors.add(outcome.error());
         }
+        Events previous = cache;
+        if (events.isEmpty() && previous != null && !previous.events().isEmpty()) {
+            // 本次全部失败时保留上一次的成功结果，稍后重试
+            expires = Instant.now().plus(RETRY_TTL);
+            return previous;
+        }
         events.sort(Comparator.comparing(Event::date).reversed());
-        cache = new Events(
-                List.copyOf(events),
-                List.copyOf(errors),
-                "已覆盖澳洲联储、美联储 FOMC、中国人民银行及国家外汇管理局公开公告；只表示公开记录，不代表全部国际新闻。"
-        );
-        expires = Instant.now().plus(events.isEmpty() ? Duration.ofMinutes(2) : Duration.ofHours(4));
-        return cache;
+        Events result = new Events(List.copyOf(events), List.copyOf(errors), COVERAGE);
+        cache = result;
+        // 部分来源失败时 30 分钟后补抓，全部成功则缓存 4 小时
+        Duration ttl = events.isEmpty() ? RETRY_TTL : errors.isEmpty() ? FRESH_TTL : Duration.ofMinutes(30);
+        expires = Instant.now().plus(ttl);
+        return result;
     }
 
     private String get(String url) throws Exception {
@@ -171,7 +237,7 @@ public class HistoricalEventsController {
             List<CompletableFuture<List<Event>>> batch = new ArrayList<>();
             for (int page = start; page < start + batchSize && page <= maxPages; page++) {
                 final int pageNum = page;
-                batch.add(CompletableFuture.supplyAsync(() -> fetchSafePage(pageNum)));
+                batch.add(CompletableFuture.supplyAsync(() -> fetchSafePage(pageNum), executor));
             }
             for (CompletableFuture<List<Event>> future : batch) {
                 List<Event> pageItems = future.join();

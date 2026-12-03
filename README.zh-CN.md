@@ -26,7 +26,7 @@ CurrencyLens 是一个基于 Java 和 Spring Boot 的货币研究项目，关注
 
 ## 运行项目
 
-需要 Java 21、网络连接，以及 Windows、macOS 或 Linux。项目自带 Maven Wrapper，首次运行时会自动下载 Maven。
+需要 Java 25（LTS）、网络连接，以及 Windows、macOS 或 Linux。项目自带 Maven Wrapper，首次运行时会自动下载 Maven。
 
 在项目目录打开 PowerShell：
 
@@ -58,9 +58,11 @@ export TWELVE_DATA_API_KEY='YOUR_API_KEY'
 ./mvnw spring-boot:run
 ```
 
+若 Twelve Data 失败或额度用完，并以同样方式设置了 `FINNHUB_API_KEY`，程序会改用 [Finnhub](https://finnhub.io/) 实时报价（此时走势图使用 ECB 日线）。两个 Key 也可以写在项目目录下已被 git 忽略的 `application-local.properties` 中（`currencylens.twelve-data-api-key=…`、`currencylens.finnhub-api-key=…`）。
+
 不要将真实 Key 提交到仓库。接口权限、市场覆盖、延迟、额度和展示授权取决于数据商与套餐；部署或再分发数据前，请查看数据商条款。
 
-进入页面时，程序最多请求三组报价以及当前货币对的历史日线；切换货币对或历史区间可能产生额外日线请求，较长区间会分段请求。同一程序实例内，报价缓存 30 秒，日线及自定义区间缓存 15 分钟，历史公告缓存 4 小时（若抓取为空则 2 分钟后允许重试）。点击刷新只查询选中的报价，不会后台定时刷新。
+进入页面时，程序最多请求三组报价以及当前货币对的历史日线；切换货币对或历史区间可能产生额外日线请求，较长区间会分段请求。同一程序实例内，实时报价缓存 30 秒（退回参考汇率时缓存 60 秒，避免额度用完后每隔几秒重试），日线及自定义区间缓存 15 分钟，历史公告缓存 4 小时。程序启动后会在后台预抓央行公告；缓存过期时先返回已有数据，同时在后台刷新。点击刷新只查询选中的报价，不会后台定时刷新。
 
 ## 数据来源与限制
 
@@ -83,7 +85,7 @@ export TWELVE_DATA_API_KEY='YOUR_API_KEY'
 
 ## 技术栈
 
-Java 21 · Spring Boot · Maven · 原生 JavaScript · 响应式 SVG · jsoup · GitHub Actions CI
+Java 25（LTS）· Spring Boot · Maven · 原生 JavaScript · 响应式 SVG · jsoup · GitHub Actions CI
 
 ## 项目状态
 

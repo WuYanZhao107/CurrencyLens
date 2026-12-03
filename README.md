@@ -26,7 +26,7 @@ CurrencyLens is a Java and Spring Boot learning project for exploring **USD/CNY*
 
 ## Getting started
 
-Requirements: Java 21, an internet connection, and Windows, macOS, or Linux. The included Maven wrapper downloads Maven on first use.
+Requirements: Java 25 (LTS), an internet connection, and Windows, macOS, or Linux. The included Maven wrapper downloads Maven on first use.
 
 ```powershell
 # Windows PowerShell, from the project directory
@@ -56,9 +56,11 @@ export TWELVE_DATA_API_KEY='YOUR_API_KEY'
 ./mvnw spring-boot:run
 ```
 
+If Twelve Data fails or runs out of credits, the app can fall back to [Finnhub](https://finnhub.io/) live quotes when `FINNHUB_API_KEY` is set the same way (the chart then uses ECB daily history). You can also put either key in a git-ignored `application-local.properties` in the project folder (`currencylens.twelve-data-api-key=…`, `currencylens.finnhub-api-key=…`).
+
 Never commit a real key. Availability, market coverage, delay, credit limits, and display rights depend on the provider and your plan. Check the provider's terms before deploying or redistributing data.
 
-The application requests up to three quotes and the selected pair's historical series at page load. Changing the pair or range may trigger additional historical-data requests; long ranges are split into multiple requests. Quotes are cached for 30 seconds, series and custom history ranges for 15 minutes, and historical events for 4 hours (2 minutes if empty) per app instance. Manual refresh requests only the selected quote. No background polling is performed.
+The application requests up to three quotes and the selected pair's historical series at page load. Changing the pair or range may trigger additional historical-data requests; long ranges are split into multiple requests. Live quotes are cached for 30 seconds (reference-rate fallbacks for 60 seconds, so an exhausted quota is not retried every few seconds), series and custom history ranges for 15 minutes, and historical events for 4 hours. Central-bank releases are fetched in the background right after startup; once cached, expired data is served immediately while a refresh runs in the background. Manual refresh requests only the selected quote. No background polling is performed.
 
 ## Data and limitations
 
@@ -81,7 +83,7 @@ The tests include Spring application startup, mocked Twelve Data history handlin
 
 ## Technology
 
-Java 21 · Spring Boot · Maven · Vanilla JavaScript · Responsive SVG · jsoup · GitHub Actions CI
+Java 25 (LTS) · Spring Boot · Maven · Vanilla JavaScript · Responsive SVG · jsoup · GitHub Actions CI
 
 ## Project status
 
